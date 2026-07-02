@@ -360,11 +360,18 @@ _VISION_TABLE_PROMPT = (
 )
 
 
-def _vision_pdf_to_xlsx(path, model, ollama_url, dpi=220):
+def _vision_pdf_to_xlsx(path, model, ollama_url, dpi=220, think=False,
+                        num_ctx=16384):
     """
     Read tables by RENDERING each page and having the vision model read them —
     the 'like Claude' approach. Far better on complex/messy tables than the
     geometric parser. Returns (xlsx_bytes, n_tables) or (None, 0) on failure.
+
+    Speed: table extraction is a perception/transcription task, so `think` is
+    OFF by default (the vision model would otherwise burn thousands of reasoning
+    tokens per page before answering). `num_ctx` is capped well above a single
+    page's needs rather than the model's 256K default, which avoids allocating a
+    giant KV cache. keep_alive=-1 keeps the model warm across pages.
     """
     try:
         import fitz  # PyMuPDF
@@ -382,7 +389,8 @@ def _vision_pdf_to_xlsx(path, model, ollama_url, dpi=220):
             for pno, page in enumerate(doc, 1):
                 pix = page.get_pixmap(dpi=dpi)
                 resp = client.chat(
-                    model=model, keep_alive=-1,
+                    model=model, keep_alive=-1, think=think,
+                    options={"num_ctx": num_ctx},
                     messages=[{"role": "user", "images": [pix.tobytes("png")],
                                "content": _VISION_TABLE_PROMPT}],
                 )
@@ -500,6 +508,12 @@ class Pipe:
         # slower); "fast" uses the geometric parser (instant, less accurate).
         TABLE_MODEL: str = Field(default=os.getenv("TABLE_MODEL", "qwen3-vl:32b"))
         TABLE_EXTRACTION: str = Field(default="vision")
+        # Vision table extraction is a perception task, so reasoning is OFF by
+        # default (huge speedup — no multi-thousand-token think per page). Turn
+        # TABLE_THINK on only for genuinely messy tables. TABLE_NUM_CTX caps the
+        # context (vs the model's 256K default) to avoid a giant KV allocation.
+        TABLE_THINK: bool = Field(default=False)
+        TABLE_NUM_CTX: int = Field(default=16384)
         # Hybrid export: when a file request is "complex" (charts, pivots,
         # styling, formulas), the coding model writes a script that builds it
         # (Claude-style), executed in a sandboxed subprocess. Simple exports and
@@ -640,14 +654,18 @@ class Pipe:
                 # Accuracy-first: read tables visually, fall back to geometric.
                 if self.valves.TABLE_EXTRACTION == "vision":
                     data, n = _vision_pdf_to_xlsx(
-                        pdf_path, self.valves.TABLE_MODEL, self.valves.OLLAMA_URL)
+                        pdf_path, self.valves.TABLE_MODEL, self.valves.OLLAMA_URL,
+                        think=self.valves.TABLE_THINK,
+                        num_ctx=self.valves.TABLE_NUM_CTX)
                     how = f" (read visually with {self.valves.TABLE_MODEL})"
                 if not data:
                     data, n = _pdf_tables_to_xlsx(pdf_path, pdf_name)
                     how = ""
                 if not data:  # last resort: small vision model
                     data, n = _vision_pdf_to_xlsx(
-                        pdf_path, self.valves.VISION_MODEL, self.valves.OLLAMA_URL)
+                        pdf_path, self.valves.VISION_MODEL, self.valves.OLLAMA_URL,
+                        think=self.valves.TABLE_THINK,
+                        num_ctx=self.valves.TABLE_NUM_CTX)
                     how = f" (read with {self.valves.VISION_MODEL})"
                 if data:
                     fname = pdf_name.rsplit(".", 1)[0] + ".xlsx"
